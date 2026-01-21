@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useCallback } from 'react';
 import { useParams } from 'next/navigation';
 import io from 'socket.io-client';
 import SimplePeer from 'simple-peer';
@@ -101,25 +101,40 @@ const MinimizeIcon = () => (
   </svg>
 );
 
-const ZapIcon = () => (
-  <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-    <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
+const RotateIcon = () => (
+  <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/>
+    <path d="M21 3v5h-5"/>
   </svg>
 );
 
-// ⚠️ CONFIGURATION
-const SIGNALING_SERVER_URL = 'ws://localhost:8000';
-const TRANSCRIPTION_SERVER_URL = 'ws://localhost:5000';
-const GESTURE_SERVER_URL = 'ws://localhost:5001';
-
-// 🚀 SUPER OPTIMIZED SETTINGS - Higher FPS & Resolution for Better Accuracy
-const GESTURE_CONFIG = {
-  fps: 8,                    // 8 FPS (increased from 4) - Better detection
-  width: 480,                // 480x360 (increased from 320x240) - Better hand tracking
-  height: 360,
-  quality: 0.7,              // 70% quality (increased from 60%)
-  interval: 125,             // 125ms = 8 FPS
+// Device detection
+const isMobile = () => {
+  if (typeof window === 'undefined') return false;
+  return /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
 };
+
+const isTouchDevice = () => {
+  if (typeof window === 'undefined') return false;
+  return 'ontouchstart' in window || navigator.maxTouchPoints > 0;
+};
+
+// Optimized gesture config
+const getGestureConfig = () => {
+  const mobile = isMobile();
+  return {
+    fps: mobile ? 3 : 4,
+    width: mobile ? 160 : 320,
+    height: mobile ? 120 : 240,
+    quality: mobile ? 0.5 : 0.7,
+    interval: mobile ? 350 : 250,
+  };
+};
+
+// Server URLs
+const SIGNALING_SERVER_URL = process.env.NEXT_PUBLIC_SIGNALING_URL || 'https://01994f035b45.ngrok-free.app';
+const TRANSCRIPTION_SERVER_URL = process.env.NEXT_PUBLIC_TRANSCRIPTION_URL || 'https://add939b5c9fe.ngrok-free.app';
+const GESTURE_SERVER_URL = process.env.NEXT_PUBLIC_GESTURE_URL || 'https://add939b5c9e.ngrok-free.app';
 
 export default function RoomPage() {
   const { roomId } = useParams();
@@ -132,13 +147,15 @@ export default function RoomPage() {
   const isRecordingRef = useRef(false);
   const gestureIntervalRef = useRef(null);
   const subtitleTimeoutRef = useRef({});
-  const gestureTimeoutRef = useRef({});
-  const lastGestureRef = useRef(null); // Track last gesture to prevent spam
+  const lastGestureRef = useRef(null);
 
   const peersRef = useRef({});
   const videoStreams = useRef({});
+  const pendingCandidates = useRef({});
 
   const [peers, setPeers] = useState({});
+  const [peerStreams, setPeerStreams] = useState({});
+  const [iceStates, setIceStates] = useState({});
   const [currentUrl, setCurrentUrl] = useState('');
   const [isMuted, setIsMuted] = useState(false);
   const [isVideoOff, setIsVideoOff] = useState(false);
@@ -147,108 +164,403 @@ export default function RoomPage() {
   const [transcriptionEnabled, setTranscriptionEnabled] = useState(false);
   const [gestureEnabled, setGestureEnabled] = useState(false);
   const [subtitles, setSubtitles] = useState([]);
-  const [gestures, setGestures] = useState([]);
   const [isTranscribing, setIsTranscribing] = useState(false);
   const [isDetectingGesture, setIsDetectingGesture] = useState(false);
-  const [fullscreenVideoId, setFullscreenVideoId] = useState(null);
   const [gestureStats, setGestureStats] = useState({
     framesSent: 0,
     bandwidth: 0,
-    avgSize: 0
+    avgSize: 0,
+    bufferStatus: '0/60',
+    lastGesture: '',
+    confidence: 0
   });
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [deviceType, setDeviceType] = useState('desktop');
+  const [availableGestures, setAvailableGestures] = useState([]);
+  const [serverConfig, setServerConfig] = useState(null);
+  const [showRotateWarning, setShowRotateWarning] = useState(false);
 
+  // Force landscape orientation
   useEffect(() => {
-    setCurrentUrl(window.location.href);
-
-    socketRef.current = io(SIGNALING_SERVER_URL, {
-      transports: ['websocket'],
-    });
-
-    navigator.mediaDevices
-      .getUserMedia({ video: true, audio: true })
-      .then(stream => {
-        myStreamRef.current = stream;
-        if (myVideoRef.current) {
-          myVideoRef.current.srcObject = stream;
-        }
-
-        socketRef.current.emit('join-room', roomId);
-      })
-      .catch(err => {
-        alert('Izin kamera / mic ditolak');
-        console.error(err);
-      });
-
-    socketRef.current.on('all-users', users => {
-      const newPeers = {};
-      users.forEach(userId => {
-        const peer = createPeer(userId, true);
-        peersRef.current[userId] = peer;
-        newPeers[userId] = peer;
-      });
-      setPeers(newPeers);
-      setParticipantCount(Object.keys(newPeers).length + 1);
-    });
-
-    socketRef.current.on('signal', ({ from, signal }) => {
-      let peer = peersRef.current[from];
-
-      if (!peer) {
-        peer = createPeer(from, false);
-        peersRef.current[from] = peer;
-        setPeers(prev => ({ ...prev, [from]: peer }));
+    const checkOrientation = () => {
+      const isPortrait = window.innerHeight > window.innerWidth;
+      const isMobileDevice = isMobile();
+      
+      if (isMobileDevice && isPortrait) {
+        setShowRotateWarning(true);
+      } else {
+        setShowRotateWarning(false);
       }
+    };
 
-      peer.signal(signal);
-    });
+    checkOrientation();
+    
+    // Lock orientation to landscape if supported
+    if (screen.orientation && screen.orientation.lock) {
+      screen.orientation.lock('landscape').catch(err => {
+        console.log('Orientation lock not supported:', err);
+      });
+    }
 
-    socketRef.current.on('user-left', id => {
-      if (peersRef.current[id]) {
-        peersRef.current[id].destroy();
-        delete peersRef.current[id];
-        delete videoStreams.current[id];
-
-        setPeers(prev => {
-          const updated = { ...prev };
-          delete updated[id];
-          setParticipantCount(Object.keys(updated).length + 1);
-          return updated;
-        });
-      }
-    });
+    window.addEventListener('resize', checkOrientation);
+    window.addEventListener('orientationchange', checkOrientation);
 
     return () => {
-      socketRef.current?.disconnect();
-      myStreamRef.current?.getTracks().forEach(t => t.stop());
-      handleStopTranscription();
-      handleStopGesture();
+      window.removeEventListener('resize', checkOrientation);
+      window.removeEventListener('orientationchange', checkOrientation);
+      
+      // Unlock orientation on cleanup
+      if (screen.orientation && screen.orientation.unlock) {
+        screen.orientation.unlock();
+      }
     };
-  }, [roomId]);
+  }, []);
 
-  function createPeer(userId, initiator) {
+  // Detect device type
+  useEffect(() => {
+    setDeviceType(isMobile() ? 'mobile' : 'desktop');
+  }, []);
+
+  // Create peer
+  const createPeer = useCallback((userId, initiator) => {
+    console.log(`🔧 Creating peer - initiator: ${initiator}, target: ${userId}`);
+    
+    if (!myStreamRef.current) {
+      console.error('❌ Cannot create peer: No stream!');
+      return null;
+    }
+
+    const videoTracks = myStreamRef.current.getVideoTracks();
+    const audioTracks = myStreamRef.current.getAudioTracks();
+    
+    if (videoTracks.length === 0 || audioTracks.length === 0) {
+      console.error('❌ Stream missing tracks!');
+      return null;
+    }
+    
+    const METERED_USERNAME = process.env.NEXT_PUBLIC_METERED_USERNAME || '1624a5cc407a5acf9bd87a94';
+    const METERED_CREDENTIAL = process.env.NEXT_PUBLIC_METERED_CREDENTIAL || 'DtGnv9ZVMfr4w91m';
+    
     const peer = new SimplePeer({
       initiator,
       trickle: true,
       stream: myStreamRef.current,
+      config: {
+        iceServers: [
+          { urls: 'stun:stun.relay.metered.ca:80' },
+          { urls: 'stun:global.stun.twilio.com:3478' },
+          {
+            urls: 'turn:global.relay.metered.ca:80',
+            username: METERED_USERNAME,
+            credential: METERED_CREDENTIAL
+          },
+          {
+            urls: 'turn:global.relay.metered.ca:80?transport=tcp',
+            username: METERED_USERNAME,
+            credential: METERED_CREDENTIAL
+          },
+          {
+            urls: 'turn:global.relay.metered.ca:443',
+            username: METERED_USERNAME,
+            credential: METERED_CREDENTIAL
+          },
+          {
+            urls: 'turns:global.relay.metered.ca:443?transport=tcp',
+            username: METERED_USERNAME,
+            credential: METERED_CREDENTIAL
+          }
+        ],
+        iceTransportPolicy: 'all',
+        iceCandidatePoolSize: 10,
+        bundlePolicy: 'max-bundle',
+        rtcpMuxPolicy: 'require',
+      },
+      offerOptions: {
+        offerToReceiveAudio: true,
+        offerToReceiveVideo: true,
+      },
+      answerOptions: {
+        offerToReceiveAudio: true,
+        offerToReceiveVideo: true,
+      }
     });
 
     peer.on('signal', signal => {
+      if (!socketRef.current?.connected) return;
+      
       socketRef.current.emit('signal', {
         to: userId,
         from: socketRef.current.id,
         signal,
+        roomId
       });
     });
 
+    peer.on('track', (track, stream) => {
+      track.enabled = true;
+      
+      if (!videoStreams.current[userId]) {
+        videoStreams.current[userId] = stream;
+        setPeerStreams(prev => ({ ...prev, [userId]: stream }));
+      }
+    });
+
     peer.on('stream', stream => {
+      console.log(`📹 Stream received from ${userId}`);
+      
+      stream.getTracks().forEach(track => {
+        track.enabled = true;
+      });
+      
       videoStreams.current[userId] = stream;
+      setPeerStreams(prev => ({ ...prev, [userId]: stream }));
       setPeers(prev => ({ ...prev }));
     });
 
-    peer.on('error', err => console.error('Peer error:', err));
+    peer.on('connect', () => {
+      console.log(`✅ Connected with ${userId}`);
+    });
+
+    peer.on('error', err => {
+      console.error(`❌ Peer error with ${userId}:`, err);
+    });
+
+    peer._pc.oniceconnectionstatechange = () => {
+      const state = peer._pc.iceConnectionState;
+      setIceStates(prev => ({ ...prev, [userId]: state }));
+      
+      if (state === 'failed') {
+        peer._pc.restartIce();
+      }
+    };
 
     return peer;
-  }
+  }, [roomId]);
+
+  // Main setup
+  useEffect(() => {
+    let mounted = true;
+
+    const setup = async () => {
+      try {
+        console.log('🎥 Requesting media...');
+        
+        // Force landscape video constraints
+        const constraints = {
+          video: deviceType === 'mobile' ? {
+            width: { ideal: 960, min: 640 },
+            height: { ideal: 540, max: 480 },
+            aspectRatio: { ideal: 16/9 },
+            facingMode: 'user',
+            frameRate: { ideal: 24, max: 30 }
+          } : {
+            width: { ideal: 1920, min: 1280 },
+            height: { ideal: 1080, max: 720 },
+            aspectRatio: { ideal: 16/9 },
+            facingMode: 'user'
+          },
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+            sampleRate: deviceType === 'mobile' ? 16000 : 48000
+          }
+        };
+
+        const stream = await navigator.mediaDevices.getUserMedia(constraints);
+
+        if (!mounted) {
+          stream.getTracks().forEach(t => t.stop());
+          return;
+        }
+
+        myStreamRef.current = stream;
+        
+        if (myVideoRef.current) {
+          myVideoRef.current.srcObject = stream;
+        }
+
+        setCurrentUrl(window.location.href);
+
+        socketRef.current = io(SIGNALING_SERVER_URL, {
+          transports: ['websocket', 'polling'],
+          reconnection: true,
+          reconnectionAttempts: 5,
+          reconnectionDelay: 1000,
+        });
+
+        socketRef.current.on('connect', () => {
+          console.log('✅ Connected! ID:', socketRef.current.id);
+          socketRef.current.emit('join-room', roomId);
+        });
+
+        socketRef.current.on('all-users', users => {
+          if (users.length === 0) {
+            setParticipantCount(1);
+            return;
+          }
+          setParticipantCount(users.length + 1);
+        });
+
+        socketRef.current.on('user-joined', ({ userId }) => {
+          if (!myStreamRef.current || peersRef.current[userId]) return;
+          
+          const peer = createPeer(userId, true);
+          if (peer) {
+            peersRef.current[userId] = peer;
+            pendingCandidates.current[userId] = [];
+            setPeers(prev => {
+              const updated = { ...prev, [userId]: peer };
+              setParticipantCount(Object.keys(updated).length + 1);
+              return updated;
+            });
+          }
+        });
+
+        socketRef.current.on('signal', ({ from, signal }) => {
+          let peer = peersRef.current[from];
+
+          if (signal.type === 'offer') {
+            if (!peer && myStreamRef.current) {
+              peer = createPeer(from, false);
+              if (peer) {
+                peersRef.current[from] = peer;
+                pendingCandidates.current[from] = [];
+                setPeers(prev => {
+                  const updated = { ...prev, [from]: peer };
+                  setParticipantCount(Object.keys(updated).length + 1);
+                  return updated;
+                });
+              }
+            }
+            
+            if (peer) {
+              try {
+                peer.signal(signal);
+                if (pendingCandidates.current[from]?.length > 0) {
+                  pendingCandidates.current[from].forEach(candidate => {
+                    try { peer.signal(candidate); } catch (err) {}
+                  });
+                  pendingCandidates.current[from] = [];
+                }
+              } catch (err) {
+                console.error('Error applying offer:', err);
+              }
+            }
+            return;
+          }
+
+          if (signal.type === 'answer') {
+            if (peer) {
+              try {
+                peer.signal(signal);
+                if (pendingCandidates.current[from]?.length > 0) {
+                  pendingCandidates.current[from].forEach(candidate => {
+                    try { peer.signal(candidate); } catch (err) {}
+                  });
+                  pendingCandidates.current[from] = [];
+                }
+              } catch (err) {
+                console.error('Error applying answer:', err);
+              }
+            }
+            return;
+          }
+
+          if (signal.candidate) {
+            if (!peer) return;
+            
+            if (!peer._pc.remoteDescription) {
+              if (!pendingCandidates.current[from]) {
+                pendingCandidates.current[from] = [];
+              }
+              pendingCandidates.current[from].push(signal);
+              return;
+            }
+            
+            try {
+              peer.signal(signal);
+            } catch (err) {}
+          }
+        });
+
+        socketRef.current.on('user-left', id => {
+          if (peersRef.current[id]) {
+            peersRef.current[id].destroy();
+            delete peersRef.current[id];
+            delete videoStreams.current[id];
+            delete pendingCandidates.current[id];
+
+            setPeers(prev => {
+              const updated = { ...prev };
+              delete updated[id];
+              setParticipantCount(Object.keys(updated).length + 1);
+              return updated;
+            });
+            
+            setPeerStreams(prev => {
+              const updated = { ...prev };
+              delete updated[id];
+              return updated;
+            });
+            
+            setIceStates(prev => {
+              const updated = { ...prev };
+              delete updated[id];
+              return updated;
+            });
+          }
+        });
+
+        socketRef.current.on('receive-subtitle', ({ subtitle }) => {
+          if (!mounted) return;
+
+          console.log('📥 Subtitle received:', subtitle);
+
+          setSubtitles(prev => [...prev, subtitle]);
+
+          const duration = subtitle.type === 'gesture' ? 4000 : 5000;
+
+          const timeoutId = setTimeout(() => {
+            if (!mounted) return;
+
+            setSubtitles(prev =>
+              prev.map(sub =>
+                sub.id === subtitle.id ? { ...sub, fadeOut: true } : sub
+              )
+            );
+
+            setTimeout(() => {
+              if (!mounted) return;
+              setSubtitles(prev => prev.filter(sub => sub.id !== subtitle.id));
+            }, 500);
+          }, duration);
+
+          subtitleTimeoutRef.current[subtitle.id] = timeoutId;
+        });
+
+      } catch (err) {
+        console.error('❌ Setup error:', err);
+        alert('Cannot access camera/mic: ' + err.message);
+      }
+    };
+
+    setup();
+
+    return () => {
+      mounted = false;
+
+      socketRef.current?.off('receive-subtitle');
+      socketRef.current?.disconnect();
+
+      myStreamRef.current?.getTracks().forEach(t => t.stop());
+      Object.values(peersRef.current).forEach(peer => peer?.destroy());
+
+      handleStopTranscription();
+      handleStopGesture();
+    };
+  
+  }, [roomId, deviceType, createPeer]);
 
   const toggleMute = () => {
     if (myStreamRef.current) {
@@ -276,8 +588,18 @@ export default function RoomPage() {
     setTimeout(() => setCopied(false), 2000);
   };
 
+  const toggleFullscreen = () => {
+    if (!document.fullscreenElement) {
+      document.documentElement.requestFullscreen();
+      setIsFullscreen(true);
+    } else {
+      document.exitFullscreen();
+      setIsFullscreen(false);
+    }
+  };
+
   const leaveCall = () => {
-    if (confirm('Yakin ingin keluar dari meeting?')) {
+    if (confirm('Leave meeting?')) {
       socketRef.current?.disconnect();
       myStreamRef.current?.getTracks().forEach(t => t.stop());
       handleStopTranscription();
@@ -286,19 +608,13 @@ export default function RoomPage() {
     }
   };
 
-  const toggleFullscreen = (videoId) => {
-    setFullscreenVideoId(prev => prev === videoId ? null : videoId);
-  };
-
-  // TRANSCRIPTION FUNCTIONS
+  // TRANSCRIPTION (Speech-to-Text)
   const handleStopRecordingLoop = () => {
     isRecordingRef.current = false;
   };
 
   const handleStartRecordingLoop = () => {
-    if (!myStreamRef.current) {
-      return;
-    }
+    if (!myStreamRef.current) return;
 
     isRecordingRef.current = true;
     
@@ -316,14 +632,41 @@ export default function RoomPage() {
 
         const audioStream = new MediaStream([audioTrack]);
         
-        let mimeType = 'audio/webm;codecs=opus';
-        if (!MediaRecorder.isTypeSupported(mimeType)) {
-          mimeType = 'audio/webm';
+        let mimeType = '';
+        const isiOS = /iPad|iPhone|iPod/.test(navigator.userAgent);
+        
+        const mimeTypes = isiOS ? [
+          'audio/mp4',
+          'audio/aac',
+          'audio/webm;codecs=opus',
+          'audio/webm',
+          'audio/ogg;codecs=opus'
+        ] : [
+          'audio/webm;codecs=opus',
+          'audio/webm',
+          'audio/mp4',
+          'audio/ogg;codecs=opus',
+          'audio/mpeg',
+          'audio/aac'
+        ];
+        
+        for (const type of mimeTypes) {
+          if (MediaRecorder.isTypeSupported(type)) {
+            mimeType = type;
+            break;
+          }
         }
         
+        if (!mimeType) {
+          console.error('❌ No supported MIME type!');
+          return;
+        }
+        
+        const bitrate = isiOS ? 128000 : (deviceType === 'mobile' ? 48000 : 128000);
+        
         const recorder = new MediaRecorder(audioStream, {
-          mimeType: mimeType,
-          audioBitsPerSecond: 128000
+          mimeType,
+          audioBitsPerSecond: bitrate
         });
 
         let chunks = [];
@@ -337,32 +680,32 @@ export default function RoomPage() {
         recorder.onstop = () => {
           if (chunks.length > 0) {
             const blob = new Blob(chunks, { type: mimeType });
+            const minSize = isiOS ? 10000 : (deviceType === 'mobile' ? 8000 : 5000);
             
-            if (blob.size > 10000 && whisperWsRef.current?.readyState === WebSocket.OPEN) {
-              whisperWsRef.current.send(blob);
+            if (blob.size > minSize && whisperWsRef.current?.readyState === WebSocket.OPEN) {
+              blob.arrayBuffer().then(arrayBuffer => {
+                whisperWsRef.current.send(arrayBuffer);
+              });
             }
           }
-          
           chunks = [];
-          
           if (isRecordingRef.current) {
             setTimeout(recordChunk, 200);
           }
         };
 
-        recorder.onerror = (event) => {
-          setTimeout(recordChunk, 1000);
-        };
-
         recorder.start();
+        
+        const recordDuration = isiOS ? 6000 : (deviceType === 'mobile' ? 5000 : 4000);
         
         setTimeout(() => {
           if (recorder.state === 'recording') {
             recorder.stop();
           }
-        }, 4000);
+        }, recordDuration);
         
       } catch (error) {
+        console.error('❌ Recording error:', error);
         setTimeout(recordChunk, 1000);
       }
     };
@@ -373,10 +716,7 @@ export default function RoomPage() {
   const handleStartTranscription = async () => {
     try {
       const userId = socketRef.current?.id || 'user';
-      
-      whisperWsRef.current = new WebSocket(
-        `${TRANSCRIPTION_SERVER_URL}/ws/${roomId}/${userId}`
-      );
+      whisperWsRef.current = new WebSocket(`${TRANSCRIPTION_SERVER_URL}/ws/${roomId}/${userId}`);
 
       whisperWsRef.current.onopen = () => {
         setIsTranscribing(true);
@@ -389,13 +729,20 @@ export default function RoomPage() {
         
         if (data.type === 'transcript' && data.text) {
           const newSubtitle = {
-            id: `transcript-${Date.now()}-${Math.random()}`, // Unique ID
+            id: Date.now(),
             userId: data.user_id,
             text: data.text,
             timestamp: new Date().toLocaleTimeString(),
             fadeOut: false,
             type: 'transcript'
           };
+          
+          if (socketRef.current?.connected) {
+            socketRef.current.emit('send-subtitle', {
+              roomId,
+              subtitle: newSubtitle
+            });
+          }
           
           setSubtitles(prev => [...prev, newSubtitle]);
           
@@ -405,7 +752,6 @@ export default function RoomPage() {
                 sub.id === newSubtitle.id ? { ...sub, fadeOut: true } : sub
               )
             );
-            
             setTimeout(() => {
               setSubtitles(prev => prev.filter(sub => sub.id !== newSubtitle.id));
             }, 500);
@@ -416,7 +762,6 @@ export default function RoomPage() {
       };
 
       whisperWsRef.current.onerror = () => {
-        alert('Gagal connect ke transcription server');
         setIsTranscribing(false);
         setTranscriptionEnabled(false);
       };
@@ -425,28 +770,23 @@ export default function RoomPage() {
         setIsTranscribing(false);
         handleStopRecordingLoop();
       };
-
     } catch (error) {
-      alert('Gagal memulai transkripsi: ' + error.message);
+      console.error('Transcription error:', error);
     }
   };
 
   const handleStopTranscription = () => {
     handleStopRecordingLoop();
-    
     if (whisperWsRef.current) {
       whisperWsRef.current.close();
       whisperWsRef.current = null;
     }
-    
-    Object.values(subtitleTimeoutRef.current).forEach(timeoutId => {
-      clearTimeout(timeoutId);
-    });
+    Object.values(subtitleTimeoutRef.current).forEach(clearTimeout);
     subtitleTimeoutRef.current = {};
-    
     setTranscriptionEnabled(false);
     setIsTranscribing(false);
-    setSubtitles([]);
+    
+    setSubtitles(prev => prev.filter(sub => sub.type !== 'transcript'));
   };
 
   const toggleTranscription = () => {
@@ -457,159 +797,306 @@ export default function RoomPage() {
     }
   };
 
-  // 🚀 OPTIMIZED GESTURE RECOGNITION FUNCTIONS
+  // GESTURE RECOGNITION
   const captureVideoFrame = () => {
     const video = myVideoRef.current;
     if (!video || video.readyState !== video.HAVE_ENOUGH_DATA) {
       return null;
     }
 
+    const config = getGestureConfig();
     const canvas = document.createElement('canvas');
-    canvas.width = GESTURE_CONFIG.width;
-    canvas.height = GESTURE_CONFIG.height;
+    canvas.width = config.width;
+    canvas.height = config.height;
     
     const ctx = canvas.getContext('2d');
-    ctx.drawImage(video, 0, 0, GESTURE_CONFIG.width, GESTURE_CONFIG.height);
+    ctx.drawImage(video, 0, 0, config.width, config.height);
     
     return new Promise((resolve) => {
-      canvas.toBlob((blob) => {
-        resolve(blob);
-      }, 'image/jpeg', GESTURE_CONFIG.quality);
+      canvas.toBlob((blob) => resolve(blob), 'image/jpeg', config.quality);
     });
   };
 
   const sendFrameLoop = async () => {
+    // Check if WebSocket is still valid and open
     if (!gestureWsRef.current || gestureWsRef.current.readyState !== WebSocket.OPEN) {
       return;
     }
 
     try {
       const frameBlob = await captureVideoFrame();
-      if (frameBlob && gestureWsRef.current.readyState === WebSocket.OPEN) {
-        const arrayBuffer = await frameBlob.arrayBuffer();
+      
+      // Double check WebSocket is still valid after async operation
+      if (!frameBlob || !gestureWsRef.current || gestureWsRef.current.readyState !== WebSocket.OPEN) {
+        return;
+      }
+      
+      const arrayBuffer = await frameBlob.arrayBuffer();
+      
+      // Triple check before sending
+      if (gestureWsRef.current && gestureWsRef.current.readyState === WebSocket.OPEN) {
         gestureWsRef.current.send(arrayBuffer);
         
         setGestureStats(prev => ({
+          ...prev,
           framesSent: prev.framesSent + 1,
           bandwidth: prev.bandwidth + frameBlob.size,
-          avgSize: Math.round((prev.bandwidth + frameBlob.size) / (prev.framesSent + 1))
+          avgSize: Math.round((prev.bandwidth + frameBlob.size) / (prev.framesSent + 1)),
         }));
       }
     } catch (error) {
-      console.error('Error sending frame:', error);
+      console.error('Frame capture error:', error);
+      // Stop interval if there's a critical error
+      if (gestureIntervalRef.current) {
+        clearInterval(gestureIntervalRef.current);
+        gestureIntervalRef.current = null;
+      }
     }
   };
 
   const handleStartGesture = async () => {
     try {
+      let healthUrl = GESTURE_SERVER_URL;
+      if (healthUrl.startsWith('ws://')) {
+        healthUrl = healthUrl.replace('ws://', 'http://');
+      } else if (healthUrl.startsWith('wss://')) {
+        healthUrl = healthUrl.replace('wss://', 'https://');
+      }
+      healthUrl = healthUrl.replace(/\/$/, '') + '/health';
+      
+      console.log('🔍 Checking server health:', healthUrl);
+      
+      let healthData;
+      try {
+        const healthResponse = await fetch(healthUrl, {
+          method: 'GET',
+          headers: {
+            'Accept': 'application/json',
+            'ngrok-skip-browser-warning': 'true',
+          },
+        });
+        
+        if (!healthResponse.ok) {
+          throw new Error(`Server returned ${healthResponse.status}`);
+        }
+        
+        healthData = await healthResponse.json();
+        console.log('✅ Server health:', healthData);
+        
+        if (!healthData.model_loaded) {
+          alert('⚠️ Gesture server is running but model is not loaded!');
+          return;
+        }
+        
+        setServerConfig(healthData.config);
+        setAvailableGestures(healthData.gestures || []);
+        
+        console.log(`✅ Model loaded with ${healthData.num_gestures} gestures`);
+        
+      } catch (healthError) {
+        console.error('❌ Health check failed:', healthError);
+        alert(`Cannot connect to gesture server!\n\nError: ${healthError.message}`);
+        return;
+      }
+      
       const userId = socketRef.current?.id || 'user';
       
-      gestureWsRef.current = new WebSocket(
-        `${GESTURE_SERVER_URL}/ws/gesture/${roomId}/${userId}`
-      );
+      let wsUrl = GESTURE_SERVER_URL;
+      if (wsUrl.startsWith('https://')) {
+        wsUrl = wsUrl.replace('https://', 'wss://');
+      } else if (wsUrl.startsWith('http://')) {
+        wsUrl = wsUrl.replace('http://', 'ws://');
+      }
+      
+      wsUrl = `${wsUrl}/ws/gesture/${roomId}/${userId}`;
+      
+      console.log('🤚 Connecting to gesture WebSocket:', wsUrl);
+      
+      gestureWsRef.current = new WebSocket(wsUrl);
 
       gestureWsRef.current.onopen = () => {
+        console.log('✅ Gesture WebSocket connected');
         setIsDetectingGesture(true);
         setGestureEnabled(true);
-        setGestureStats({ framesSent: 0, bandwidth: 0, avgSize: 0 });
+        setGestureStats({ 
+          framesSent: 0, 
+          bandwidth: 0, 
+          avgSize: 0, 
+          bufferStatus: '0/60',
+          lastGesture: '',
+          confidence: 0
+        });
+        lastGestureRef.current = null;
         
-        gestureIntervalRef.current = setInterval(sendFrameLoop, GESTURE_CONFIG.interval);
+        const config = getGestureConfig();
+        gestureIntervalRef.current = setInterval(sendFrameLoop, config.interval);
       };
 
       gestureWsRef.current.onmessage = (event) => {
         const data = JSON.parse(event.data);
         
+        if (data.type === 'connected') {
+          console.log('✅ Gesture recognition ready:', data.message);
+          if (data.gestures) {
+            setAvailableGestures(data.gestures);
+          }
+          if (data.config) {
+            setServerConfig(data.config);
+          }
+          return;
+        }
+
+        if (data.type === 'buffer_status') {
+          setGestureStats(prev => ({
+            ...prev,
+            bufferStatus: `${data.buffer_size}/${data.buffer_max}`
+          }));
+          return;
+        }
+
+        if (data.type === 'low_confidence') {
+          console.log(`⚠️ Low confidence: ${data.gesture} (${(data.confidence * 100).toFixed(0)}%)`);
+          setGestureStats(prev => ({
+            ...prev,
+            lastGesture: `${data.gesture} (low)`,
+            confidence: data.confidence
+          }));
+          return;
+        }
+        
         if (data.type === 'gesture' && data.gesture) {
-          // 🛡️ FILTER: Ignore low confidence predictions
-          if (data.confidence < 0.75) {
-            console.log(`⚠️ Ignored low confidence: ${data.gesture} (${(data.confidence * 100).toFixed(1)}%)`);
+          const confidencePercent = Math.round(data.confidence * 100);
+          
+          const isDuplicate = 
+            lastGestureRef.current &&
+            lastGestureRef.current.gesture === data.gesture &&
+            (Date.now() - lastGestureRef.current.timestamp) < 2000;
+
+          if (isDuplicate) {
+            console.log(`🔄 Skipping duplicate: ${data.gesture}`);
             return;
           }
-          
-          // 🛡️ FILTER: Prevent spam - same gesture within 2 seconds
-          const now = Date.now();
-          if (lastGestureRef.current) {
-            const timeDiff = now - lastGestureRef.current.timestamp;
-            if (lastGestureRef.current.gesture === data.gesture && timeDiff < 2000) {
-              console.log(`⚠️ Ignored duplicate gesture: ${data.gesture} (too soon)`);
-              return;
-            }
-          }
-          
-          // Update last gesture tracker
-          lastGestureRef.current = {
-            gesture: data.gesture,
-            timestamp: now
-          };
+
+          const gestureText = `[BISINDO] ${data.gesture}`;
           
           const newGesture = {
-            id: `gesture-${Date.now()}-${Math.random()}`, // Unique ID
+            id: Date.now(),
             userId: data.user_id,
+            text: gestureText,
             gesture: data.gesture,
             confidence: data.confidence,
             timestamp: new Date().toLocaleTimeString(),
             fadeOut: false,
-            type: 'gesture'
+            type: 'gesture',
+            smoothed: data.smoothed || false
           };
           
-          setGestures(prev => [...prev, newGesture]);
+          lastGestureRef.current = {
+            gesture: data.gesture,
+            timestamp: Date.now()
+          };
+          
+          console.log(`👋 Gesture: ${data.gesture} (${confidencePercent}%) ${data.smoothed ? '[smoothed]' : ''}`);
+          
+          if (socketRef.current?.connected) {
+            socketRef.current.emit('send-subtitle', {
+              roomId,
+              subtitle: newGesture
+            });
+          }
+          
+          setSubtitles(prev => [...prev, newGesture]);
+          
+          setGestureStats(prev => ({
+            ...prev,
+            lastGesture: data.gesture,
+            confidence: data.confidence
+          }));
           
           const timeoutId = setTimeout(() => {
-            setGestures(prev => 
-              prev.map(g => 
-                g.id === newGesture.id ? { ...g, fadeOut: true } : g
+            setSubtitles(prev => 
+              prev.map(item => 
+                item.id === newGesture.id ? { ...item, fadeOut: true } : item
               )
             );
-            
             setTimeout(() => {
-              setGestures(prev => prev.filter(g => g.id !== newGesture.id));
+              setSubtitles(prev => prev.filter(item => item.id !== newGesture.id));
             }, 500);
           }, 4000);
           
-          gestureTimeoutRef.current[newGesture.id] = timeoutId;
+          subtitleTimeoutRef.current[newGesture.id] = timeoutId;
         }
       };
 
-      gestureWsRef.current.onerror = () => {
-        alert('Gagal connect ke gesture server. Pastikan server running!');
+      gestureWsRef.current.onerror = (error) => {
+        console.error('❌ Gesture WebSocket error:', error);
         setIsDetectingGesture(false);
         setGestureEnabled(false);
+        alert(`Failed to connect to gesture server.\n\nMake sure:\n1. FastAPI server is running\n2. Server URL is correct`);
       };
 
       gestureWsRef.current.onclose = () => {
+        console.log('🔌 Gesture WebSocket closed');
         setIsDetectingGesture(false);
         if (gestureIntervalRef.current) {
           clearInterval(gestureIntervalRef.current);
         }
       };
-
     } catch (error) {
-      alert('Gagal memulai gesture recognition: ' + error.message);
+      console.error('❌ Gesture error:', error);
+      alert('Failed to connect to gesture server: ' + error.message);
     }
   };
 
   const handleStopGesture = () => {
+    // Clear interval first to prevent new frames from being sent
     if (gestureIntervalRef.current) {
       clearInterval(gestureIntervalRef.current);
       gestureIntervalRef.current = null;
     }
     
+    // Close WebSocket connection
     if (gestureWsRef.current) {
-      gestureWsRef.current.close();
+      try {
+        if (gestureWsRef.current.readyState === WebSocket.OPEN || 
+            gestureWsRef.current.readyState === WebSocket.CONNECTING) {
+          gestureWsRef.current.close();
+        }
+      } catch (error) {
+        console.error('Error closing gesture WebSocket:', error);
+      }
       gestureWsRef.current = null;
     }
     
-    Object.values(gestureTimeoutRef.current).forEach(timeoutId => {
-      clearTimeout(timeoutId);
+    // Clear timeouts for gesture subtitles
+    Object.keys(subtitleTimeoutRef.current).forEach(id => {
+      const subtitle = subtitles.find(s => s.id === parseInt(id));
+      if (subtitle && subtitle.type === 'gesture') {
+        clearTimeout(subtitleTimeoutRef.current[id]);
+        delete subtitleTimeoutRef.current[id];
+      }
     });
-    gestureTimeoutRef.current = {};
-    
-    // Reset last gesture tracker
-    lastGestureRef.current = null;
     
     setGestureEnabled(false);
     setIsDetectingGesture(false);
-    setGestures([]);
+    lastGestureRef.current = null;
+    
+    // Clear only gesture subtitles
+    setSubtitles(prev => prev.filter(sub => sub.type !== 'gesture'));
+    
+    // Clear available gestures list
+    setAvailableGestures([]);
+    setServerConfig(null);
+    
+    // Reset stats
+    setGestureStats({
+      framesSent: 0,
+      bandwidth: 0,
+      avgSize: 0,
+      bufferStatus: '0/60',
+      lastGesture: '',
+      confidence: 0
+    });
   };
 
   const toggleGesture = () => {
@@ -620,56 +1107,90 @@ export default function RoomPage() {
     }
   };
 
+  // Calculate grid layout for landscape mode
+  const getGridLayout = () => {
+    const totalParticipants = Object.keys(peers).length + 1;
+    
+    if (totalParticipants === 1) return 'grid-cols-1';
+    if (totalParticipants === 2) return 'grid-cols-2';
+    if (totalParticipants <= 4) return 'grid-cols-2';
+    if (totalParticipants <= 6) return 'grid-cols-3';
+    return 'grid-cols-3 xl:grid-cols-4';
+  };
+
   return (
-    <div className="min-h-screen bg-gradient-to-br from-gray-900 via-slate-900 to-gray-900 text-white flex flex-col">
-      {/* Header - Responsive */}
-      <header className="bg-gray-800/50 backdrop-blur-lg border-b border-gray-700/50 px-3 sm:px-6 py-3 sm:py-4">
-        <div className="max-w-7xl mx-auto flex items-center justify-between gap-2">
+    <div className="fixed inset-0 bg-gradient-to-br from-gray-900 via-slate-900 to-gray-900 text-white flex flex-col overflow-hidden">
+      {/* Rotate Warning Overlay for Mobile Portrait */}
+      {showRotateWarning && (
+        <div className="fixed inset-0 bg-black/95 z-[9999] flex items-center justify-center p-6">
+          <div className="text-center">
+            <div className="mb-6 flex justify-center">
+              <div className="w-24 h-24 bg-blue-600/20 rounded-full flex items-center justify-center animate-pulse">
+                <RotateIcon />
+              </div>
+            </div>
+            <h2 className="text-2xl font-bold mb-4">Please Rotate Your Device</h2>
+            <p className="text-gray-300 mb-2">For the best experience,</p>
+            <p className="text-gray-300">please rotate your device to landscape mode</p>
+            <div className="mt-8 text-6xl animate-bounce">📱 ↻</div>
+          </div>
+        </div>
+      )}
+
+      <header className="bg-gray-800/50 backdrop-blur-lg border-b border-gray-700/50 px-3 sm:px-6 py-2 sm:py-3 flex-shrink-0">
+        <div className="max-w-7xl mx-auto flex items-center justify-between">
           <div className="flex items-center gap-2 sm:gap-4">
-            <div className="w-8 h-8 sm:w-10 sm:h-10 bg-gradient-to-br from-blue-500 to-purple-600 rounded-lg flex items-center justify-center">
+            <div className="w-8 h-8 sm:w-10 sm:h-10 bg-gradient-to-br from-blue-500 to-purple-600 rounded-lg flex items-center justify-center flex-shrink-0">
               <MonitorIcon />
             </div>
-            <div>
-              <h1 className="text-sm sm:text-xl font-semibold">Video Conference</h1>
-              <p className="text-xs sm:text-sm text-gray-400 hidden sm:block">Room: {roomId}</p>
+            <div className="min-w-0">
+              <h1 className="text-xs sm:text-lg font-semibold truncate">BISINDO Conference</h1>
+              <p className="text-[10px] sm:text-xs text-gray-400 truncate">
+                Room: {roomId}
+              </p>
             </div>
           </div>
           
-          <div className="flex items-center gap-2 sm:gap-4">
-            <div className="flex items-center gap-1 sm:gap-2 bg-gray-700/50 px-2 sm:px-4 py-1.5 sm:py-2 rounded-lg">
+          <div className="flex items-center gap-1 sm:gap-3">
+            <div className="flex items-center gap-1 sm:gap-2 bg-gray-700/50 px-2 sm:px-3 py-1 sm:py-2 rounded-lg">
               <UsersIcon />
-              <span className="text-xs sm:text-sm font-medium">{participantCount}</span>
+              <span className="text-xs sm:text-sm font-medium">
+                {participantCount}
+              </span>
             </div>
             
             <button
               onClick={copyRoomLink}
-              className="flex items-center gap-1 sm:gap-2 bg-blue-600 hover:bg-blue-700 px-2 sm:px-4 py-1.5 sm:py-2 rounded-lg transition-colors"
+              className="flex items-center gap-1 sm:gap-2 bg-blue-600 hover:bg-blue-700 px-2 sm:px-3 py-1 sm:py-2 rounded-lg transition-colors text-xs sm:text-sm"
             >
               <CopyIcon />
-              <span className="text-xs sm:text-sm font-medium hidden sm:inline">{copied ? 'Copied!' : 'Share'}</span>
+              <span className="hidden sm:inline">
+                {copied ? 'Copied!' : 'Share'}
+              </span>
+            </button>
+
+            <button
+              onClick={toggleFullscreen}
+              className="p-1 sm:p-2 bg-gray-700 hover:bg-gray-600 rounded-lg transition-colors"
+              title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+            >
+              {isFullscreen ? <MinimizeIcon /> : <MaximizeIcon />}
             </button>
           </div>
         </div>
       </header>
 
-      {/* Video Grid - Responsive */}
-      <main className="flex-1 p-2 sm:p-6 overflow-auto relative">
-        <div className="max-w-7xl mx-auto">
-          <div className={`grid gap-2 sm:gap-4 ${
-            fullscreenVideoId 
-              ? 'grid-cols-1' 
-              : 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4'
-          }`}>
+      <main className="flex-1 p-2 sm:p-3 overflow-hidden">
+        <div className="h-full max-w-7xl mx-auto">
+          <div className={`grid ${getGridLayout()} gap-2 h-full auto-rows-fr`}>
             {/* My Video */}
-            <div className={`relative bg-gray-800 rounded-xl overflow-hidden shadow-2xl border border-gray-700/50 group ${
-              fullscreenVideoId === 'me' ? 'col-span-full row-span-full' : ''
-            }`}>
+            <div className="relative bg-gray-800 rounded-lg overflow-hidden shadow-2xl border border-gray-700/50 group min-h-0">
               <video
                 ref={myVideoRef}
                 autoPlay
                 muted
                 playsInline
-                className="w-full aspect-video object-cover"
+                className="w-full h-full object-contain bg-black"
               />
               {isVideoOff && (
                 <div className="absolute inset-0 bg-gradient-to-br from-gray-700 to-gray-800 flex items-center justify-center">
@@ -678,21 +1199,12 @@ export default function RoomPage() {
                   </div>
                 </div>
               )}
-              
-              {/* Fullscreen button */}
-              <button
-                onClick={() => toggleFullscreen('me')}
-                className="absolute top-2 right-2 sm:top-3 sm:right-3 bg-black/50 hover:bg-black/70 backdrop-blur-sm p-2 rounded-lg transition-all opacity-0 group-hover:opacity-100"
-              >
-                {fullscreenVideoId === 'me' ? <MinimizeIcon /> : <MaximizeIcon />}
-              </button>
-              
-              <div className="absolute bottom-0 left-0 right-0 bg-gradient-to-t from-black/80 to-transparent p-2 sm:p-4">
+              <div className="absolute bottom-0 left-0 right-0 bg-gradient-to-t from-black/80 to-transparent p-2 sm:p-3">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs sm:text-sm font-medium flex items-center gap-2">
-                    You (Host)
+                  <span className="text-xs sm:text-sm font-medium flex items-center gap-1 sm:gap-2">
+                    You
                     {isMuted && (
-                      <span className="w-4 h-4 sm:w-5 sm:h-5 text-red-400">
+                      <span className="w-4 h-4 text-red-400">
                         <MicOffIcon />
                       </span>
                     )}
@@ -703,218 +1215,232 @@ export default function RoomPage() {
             </div>
 
             {/* Peer Videos */}
-            {Object.keys(peers).map((id, index) => (
-              <div 
-                key={id} 
-                className={`relative bg-gray-800 rounded-xl overflow-hidden shadow-2xl border border-gray-700/50 group ${
-                  fullscreenVideoId === id ? 'col-span-full row-span-full' : ''
-                }`}
-              >
-                <video
-                  autoPlay
-                  playsInline
-                  ref={el => {
-                    if (el && videoStreams.current[id]) {
-                      el.srcObject = videoStreams.current[id];
-                    }
-                  }}
-                  className="w-full aspect-video object-cover"
-                />
-                
-                {/* Fullscreen button */}
-                <button
-                  onClick={() => toggleFullscreen(id)}
-                  className="absolute top-2 right-2 sm:top-3 sm:right-3 bg-black/50 hover:bg-black/70 backdrop-blur-sm p-2 rounded-lg transition-all opacity-0 group-hover:opacity-100"
-                >
-                  {fullscreenVideoId === id ? <MinimizeIcon /> : <MaximizeIcon />}
-                </button>
-                
-                <div className="absolute bottom-0 left-0 right-0 bg-gradient-to-t from-black/80 to-transparent p-2 sm:p-4">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs sm:text-sm font-medium">Participant {index + 1}</span>
-                    <div className="w-2 h-2 bg-green-500 rounded-full animate-pulse"></div>
+            {Object.keys(peers).map((id, index) => {
+              const stream = peerStreams[id] || videoStreams.current[id];
+              
+              if (!stream) {
+                return (
+                  <div key={id} className="relative bg-gray-800 rounded-lg overflow-hidden shadow-2xl border border-gray-700/50 min-h-0">
+                    <div className="w-full h-full bg-gradient-to-br from-gray-700 to-gray-800 flex items-center justify-center">
+                      <div className="text-center">
+                        <div className="w-12 h-12 sm:w-16 sm:h-16 mx-auto mb-3 bg-blue-500/20 rounded-full flex items-center justify-center">
+                          <div className="w-6 h-6 sm:w-8 sm:h-8 border-4 border-blue-500 border-t-transparent rounded-full animate-spin"></div>
+                        </div>
+                        <p className="text-xs sm:text-sm text-gray-400">Connecting...</p>
+                      </div>
+                    </div>
+                  </div>
+                );
+              }
+              
+              return (
+                <div key={id} className="relative bg-gray-800 rounded-lg overflow-hidden shadow-2xl border border-gray-700/50 group min-h-0">
+                  <div className="absolute top-1 sm:top-2 right-1 sm:right-2 z-10">
+                    <div className={`px-1 sm:px-2 py-0.5 sm:py-1 rounded text-[10px] sm:text-xs font-semibold ${
+                      iceStates[id] === 'connected' || iceStates[id] === 'completed' 
+                        ? 'bg-green-600/90' 
+                        : iceStates[id] === 'checking'
+                        ? 'bg-yellow-600/90 animate-pulse'
+                        : 'bg-gray-600/90'
+                    }`}>
+                      {iceStates[id] === 'connected' || iceStates[id] === 'completed' 
+                        ? '🟢' 
+                        : iceStates[id] === 'checking'
+                        ? '🟡'
+                        : '⚪'
+                      }
+                    </div>
+                  </div>
+                  
+                  <video
+                    key={`video-${id}-${stream.id}`}
+                    data-peer-id={id}
+                    autoPlay
+                    playsInline
+                    ref={el => {
+                      if (el && el.srcObject !== stream) {
+                        el.srcObject = stream;
+                        el.muted = false;
+                        el.volume = 1.0;
+                        
+                        const playPromise = el.play();
+                        if (playPromise !== undefined) {
+                          playPromise.catch(() => {
+                            el.muted = true;
+                            el.play().then(() => {
+                              setTimeout(() => {
+                                el.muted = false;
+                              }, 1000);
+                            });
+                          });
+                        }
+                      }
+                    }}
+                    className="w-full h-full object-contain bg-black"
+                    onLoadedMetadata={(e) => {
+                      e.target.play().catch(() => {});
+                    }}
+                  />
+                  
+                  <div className="absolute bottom-0 left-0 right-0 bg-gradient-to-t from-black/80 to-transparent p-2 sm:p-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs sm:text-sm font-medium">
+                        Participant {index + 1}
+                      </span>
+                      <div className="w-2 h-2 bg-green-500 rounded-full animate-pulse"></div>
+                    </div>
+                    
+                    {isTouchDevice() && (
+                      <button
+                        onClick={(e) => {
+                          const videoEl = e.target.closest('.group').querySelector('video');
+                          if (videoEl) {
+                            videoEl.muted = false;
+                            videoEl.volume = 1.0;
+                            videoEl.play().then(() => {
+                              e.target.textContent = '✅';
+                              e.target.disabled = true;
+                            }).catch(() => {});
+                          }
+                        }}
+                        className="mt-1 sm:mt-2 w-full bg-blue-600/80 hover:bg-blue-700 text-[10px] sm:text-xs py-1 px-2 rounded transition-colors disabled:bg-gray-600"
+                      >
+                        🔊 Tap to Unmute
+                      </button>
+                    )}
                   </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
 
-        {/* Gesture Stats Badge - Responsive */}
-        {gestureEnabled && (
-          <div className="fixed top-16 sm:top-24 left-2 sm:left-6 bg-purple-900/80 backdrop-blur-lg rounded-lg px-3 py-2 sm:px-4 sm:py-3 shadow-2xl border border-purple-500/50 z-50 max-w-[160px] sm:max-w-none">
-            <div className="flex items-center gap-2 sm:gap-3">
-              <div className="flex items-center gap-1 sm:gap-2 text-purple-200">
-                <ZapIcon />
-                <span className="text-[10px] sm:text-xs font-semibold">OPTIMIZED</span>
-              </div>
-            </div>
-            <div className="mt-1 sm:mt-2 space-y-0.5 sm:space-y-1 text-[10px] sm:text-xs text-purple-300">
-              <div className="flex justify-between gap-2 sm:gap-4">
-                <span>FPS:</span>
-                <span className="font-mono font-semibold">{GESTURE_CONFIG.fps}</span>
-              </div>
-              <div className="flex justify-between gap-2 sm:gap-4">
-                <span>Res:</span>
-                <span className="font-mono font-semibold">{GESTURE_CONFIG.width}x{GESTURE_CONFIG.height}</span>
-              </div>
-              <div className="flex justify-between gap-2 sm:gap-4">
-                <span>Frames:</span>
-                <span className="font-mono font-semibold">{gestureStats.framesSent}</span>
-              </div>
-              <div className="flex justify-between gap-2 sm:gap-4">
-                <span>Avg:</span>
-                <span className="font-mono font-semibold">{(gestureStats.avgSize / 1024).toFixed(1)} KB</span>
-              </div>
+        {/* Subtitles */}
+        {subtitles.length > 0 && (
+          <div className="fixed bottom-14 sm:bottom-20 left-0 right-0 px-2 sm:px-6 pointer-events-none z-40">
+            <div className="max-w-4xl mx-auto space-y-1 sm:space-y-2">
+              {subtitles.slice(-3).map((item) => (
+                <div 
+                  key={item.id} 
+                  className={`backdrop-blur-lg rounded-lg px-3 sm:px-6 py-2 sm:py-3 transition-all duration-500 bg-black/95 border border-gray-600 ${
+                    item.fadeOut ? 'opacity-0 transform translate-y-2' : 'opacity-100'
+                  }`}
+                >
+                  <div className="text-white">
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="text-[10px] sm:text-xs text-gray-400">
+                        {item.timestamp}
+                      </span>
+                      {item.type === 'gesture' && item.confidence && (
+                        <span className="text-[10px] sm:text-xs text-gray-400">
+                          {Math.round(item.confidence * 100)}%
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-xs sm:text-base font-medium">
+                      {item.text}
+                    </div>
+                  </div>
+                </div>
+              ))}
             </div>
           </div>
         )}
 
-        {/* Gestures & Subtitles Combined - Unified Subtitle Style at Bottom */}
-        {(gestures.length > 0 || subtitles.length > 0) && (
-          <div className="fixed bottom-16 sm:bottom-24 left-1/2 transform -translate-x-1/2 w-full max-w-xs sm:max-w-4xl px-3 sm:px-6 pointer-events-none z-40">
-            <div className="space-y-2">
-              {/* Gesture Display - Unified with Subtitle */}
-              {gestures.map((gesture) => (
-                <div 
-                  key={gesture.id} 
-                  className={`bg-gradient-to-r from-purple-600/95 to-purple-700/95 backdrop-blur-lg rounded-lg sm:rounded-xl px-4 sm:px-8 py-3 sm:py-4 text-center shadow-2xl border border-purple-400/50 transition-all duration-500 ${
-                    gesture.fadeOut 
-                      ? 'opacity-0 transform translate-y-2' 
-                      : 'opacity-100 transform translate-y-0'
-                  }`}
-                  style={{
-                    animation: gesture.fadeOut ? 'none' : 'slideUp 0.3s ease-out'
-                  }}
-                >
-                  <div className="text-white">
-                    <div className="flex items-center justify-center gap-2 mb-1">
-                      <div className="w-5 h-5 sm:w-6 sm:h-6 bg-white/30 rounded-full flex items-center justify-center flex-shrink-0">
-                        <HandIcon />
-                      </div>
-                      <span className="text-[10px] sm:text-xs text-purple-200 font-medium">
-                        GESTURE • {gesture.timestamp}
-                      </span>
-                    </div>
-                    <div className="text-lg sm:text-3xl font-bold">{gesture.gesture}</div>
-                    <div className="text-[10px] sm:text-sm text-purple-200 mt-1">
-                      Confidence: {(gesture.confidence * 100).toFixed(0)}%
-                    </div>
+        {/* Gesture Stats */}
+        {gestureEnabled && deviceType === 'desktop' && (
+          <div className="fixed top-16 left-2 sm:left-4 bg-purple-900/90 backdrop-blur-lg rounded-lg px-2 sm:px-3 py-2 shadow-2xl border-2 border-purple-500 z-50 max-w-[150px]">
+            <div className="text-[10px] sm:text-xs text-purple-100 space-y-1">
+              <div className="font-bold text-purple-200 mb-1">📊 Stats</div>
+              <div>Frames: {gestureStats.framesSent}</div>
+              <div>Size: {(gestureStats.avgSize / 1024).toFixed(1)}KB</div>
+              <div>Buffer: {gestureStats.bufferStatus}</div>
+              {gestureStats.lastGesture && (
+                <>
+                  <div className="border-t border-purple-700 my-1 pt-1">
+                    <div className="font-semibold truncate">{gestureStats.lastGesture}</div>
+                    <div>{Math.round(gestureStats.confidence * 100)}%</div>
                   </div>
-                </div>
-              ))}
-              
-              {/* Transcription Subtitles - Unified Style */}
-              {subtitles.map((subtitle) => (
-                <div 
-                  key={subtitle.id} 
-                  className={`bg-black/95 backdrop-blur-lg rounded-lg sm:rounded-xl px-4 sm:px-8 py-3 sm:py-4 text-center shadow-2xl border border-gray-600/50 transition-all duration-500 ${
-                    subtitle.fadeOut 
-                      ? 'opacity-0 transform translate-y-2' 
-                      : 'opacity-100 transform translate-y-0'
-                  }`}
-                  style={{
-                    animation: subtitle.fadeOut ? 'none' : 'slideUp 0.3s ease-out'
-                  }}
-                >
-                  <div className="text-white">
-                    <div className="flex items-center justify-center gap-2 mb-1">
-                      <SubtitlesIcon />
-                      <span className="text-[10px] sm:text-xs text-gray-400 font-medium">
-                        SPEECH • {subtitle.timestamp}
-                      </span>
-                    </div>
-                    <div className="text-base sm:text-2xl font-semibold">{subtitle.text}</div>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Available Gestures */}
+        {availableGestures.length > 0 && gestureEnabled && deviceType === 'desktop' && (
+          <div className="fixed top-16 right-2 sm:right-4 bg-indigo-900/90 backdrop-blur-lg rounded-lg px-2 sm:px-3 py-2 shadow-2xl border-2 border-indigo-500 z-50 max-w-[200px]">
+            <div className="text-[10px] sm:text-xs text-indigo-100">
+              <div className="font-bold text-indigo-200 mb-2">🎯 Gestures</div>
+              <div className="grid grid-cols-2 gap-1">
+                {availableGestures.slice(0, 8).map((gesture, idx) => (
+                  <div key={idx} className="bg-indigo-800/50 px-1 py-0.5 rounded text-center text-[9px] sm:text-[10px] truncate">
+                    {gesture}
                   </div>
-                </div>
-              ))}
+                ))}
+              </div>
             </div>
           </div>
         )}
       </main>
 
-      <style jsx>{`
-        @keyframes slideUp {
-          from {
-            opacity: 0;
-            transform: translateY(20px);
-          }
-          to {
-            opacity: 1;
-            transform: translateY(0);
-          }
-        }
-      `}</style>
-
-      {/* Control Bar - Responsive */}
-      <footer className="bg-gray-800/50 backdrop-blur-lg border-t border-gray-700/50 px-3 sm:px-6 py-3 sm:py-4">
-        <div className="max-w-7xl mx-auto flex items-center justify-center gap-2 sm:gap-4">
+      <footer className="bg-gray-800/50 backdrop-blur-lg border-t border-gray-700/50 px-2 sm:px-4 py-2 sm:py-3 flex-shrink-0">
+        <div className="max-w-7xl mx-auto flex items-center justify-center gap-2 sm:gap-3">
           <button
             onClick={toggleMute}
-            className={`p-2.5 sm:p-4 rounded-full transition-all ${
-              isMuted 
-                ? 'bg-red-600 hover:bg-red-700' 
-                : 'bg-gray-700 hover:bg-gray-600'
+            className={`p-2 sm:p-3 rounded-full transition-all ${
+              isMuted ? 'bg-red-600 hover:bg-red-700' : 'bg-gray-700 hover:bg-gray-600'
             }`}
-            title={isMuted ? 'Unmute' : 'Mute'}
+            aria-label={isMuted ? 'Unmute' : 'Mute'}
           >
             {isMuted ? <MicOffIcon /> : <MicIcon />}
           </button>
 
           <button
             onClick={toggleVideo}
-            className={`p-2.5 sm:p-4 rounded-full transition-all ${
-              isVideoOff 
-                ? 'bg-red-600 hover:bg-red-700' 
-                : 'bg-gray-700 hover:bg-gray-600'
+            className={`p-2 sm:p-3 rounded-full transition-all ${
+              isVideoOff ? 'bg-red-600 hover:bg-red-700' : 'bg-gray-700 hover:bg-gray-600'
             }`}
-            title={isVideoOff ? 'Turn on camera' : 'Turn off camera'}
+            aria-label={isVideoOff ? 'Turn on camera' : 'Turn off camera'}
           >
             {isVideoOff ? <VideoOffIcon /> : <VideoIcon />}
           </button>
 
           <button
             onClick={toggleTranscription}
-            className={`p-2.5 sm:p-4 rounded-full transition-all relative ${
-              transcriptionEnabled 
-                ? 'bg-green-600 hover:bg-green-700' 
-                : 'bg-gray-700 hover:bg-gray-600'
+            className={`p-2 sm:p-3 rounded-full transition-all relative ${
+              transcriptionEnabled ? 'bg-green-600 hover:bg-green-700' : 'bg-gray-700 hover:bg-gray-600'
             }`}
-            title={transcriptionEnabled ? 'Stop transcription' : 'Start transcription'}
+            aria-label="Toggle transcription"
+            title="Speech-to-Text"
           >
             <SubtitlesIcon />
             {isTranscribing && (
-              <span className="absolute top-1 right-1 sm:top-2 sm:right-2 w-1.5 h-1.5 sm:w-2 sm:h-2 bg-red-500 rounded-full animate-pulse"></span>
+              <span className="absolute top-1 right-1 w-2 h-2 bg-red-500 rounded-full animate-pulse"></span>
             )}
           </button>
 
           <button
             onClick={toggleGesture}
-            className={`p-2.5 sm:p-4 rounded-full transition-all relative ${
-              gestureEnabled 
-                ? 'bg-purple-600 hover:bg-purple-700' 
-                : 'bg-gray-700 hover:bg-gray-600'
+            className={`p-2 sm:p-3 rounded-full transition-all relative ${
+              gestureEnabled ? 'bg-purple-600 hover:bg-purple-700' : 'bg-gray-700 hover:bg-gray-600'
             }`}
-            title={gestureEnabled ? 'Stop gesture recognition' : 'Start gesture recognition'}
+            aria-label="Toggle gesture recognition"
+            title="BISINDO Gesture"
           >
             <HandIcon />
             {isDetectingGesture && (
-              <span className="absolute top-1 right-1 sm:top-2 sm:right-2 w-1.5 h-1.5 sm:w-2 sm:h-2 bg-red-500 rounded-full animate-pulse"></span>
+              <span className="absolute top-1 right-1 w-2 h-2 bg-red-500 rounded-full animate-pulse"></span>
             )}
           </button>
 
           <button
             onClick={leaveCall}
-            className="p-2.5 sm:p-4 rounded-full bg-red-600 hover:bg-red-700 transition-all"
-            title="Leave call"
+            className="p-2 sm:p-3 rounded-full bg-red-600 hover:bg-red-700 transition-all"
+            aria-label="Leave call"
           >
             <PhoneOffIcon />
           </button>
-        </div>
-        
-        {/* Mobile hint */}
-        <div className="text-center mt-2 sm:hidden">
-          <p className="text-xs text-gray-500">Tap video to fullscreen</p>
         </div>
       </footer>
     </div>
